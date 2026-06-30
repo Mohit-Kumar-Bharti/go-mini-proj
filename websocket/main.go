@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,6 +14,32 @@ import (
 var (
 	WSPort = ":3032"
 )
+
+type MsgType string
+
+const (
+	MsgType_Broadcast MsgType = "broadcast"
+)
+
+type ReqMsg struct {
+	MsgType MsgType
+	Client  *Client
+	Data    string
+}
+
+type ResMsg struct {
+	MsgType  MsgType
+	Data     string
+	SenderId string
+}
+
+func NewResMsg(msg *ReqMsg) *ResMsg {
+	return &ResMsg{
+		MsgType:  msg.MsgType,
+		Data:     msg.Data,
+		SenderId: msg.Client.ID,
+	}
+}
 
 type Client struct {
 	ID   string
@@ -29,11 +56,35 @@ func NewClient(conn *websocket.Conn) *Client {
 	}
 }
 
+func (c *Client) readMsgLoop(srv *Server) {
+	defer func() {
+		c.conn.Close()
+		srv.leaveClient <- c
+	}()
+	for {
+		_, b, err := c.conn.ReadMessage()
+		if err != nil {
+			return
+		}
+
+		msg := new(ReqMsg)
+		err = json.Unmarshal(b, msg)
+		if err != nil {
+			fmt.Printf("unalbe to unmarshal the message %v", err)
+			continue
+		}
+
+		srv.broadcastCH <- msg
+
+	}
+}
+
 type Server struct {
 	clients     map[string]*Client
 	mu          *sync.RWMutex
 	joinClient  chan *Client
 	leaveClient chan *Client
+	broadcastCH chan *ReqMsg
 }
 
 func NewServer() *Server {
@@ -42,6 +93,7 @@ func NewServer() *Server {
 		mu:          new(sync.RWMutex),
 		joinClient:  make(chan *Client),
 		leaveClient: make(chan *Client),
+		broadcastCH: make(chan *ReqMsg),
 	}
 }
 
@@ -52,6 +104,12 @@ func (s *Server) AcceptLoop() {
 			s.join(c)
 		case c := <-s.leaveClient:
 			s.leave(c)
+		case msg := <-s.broadcastCH:
+			cls := make([]*Client, 0)
+			for _, cl := range s.clients {
+				cls = append(cls, cl)
+			}
+			go s.broadcast(cls, msg)
 
 		}
 	}
@@ -66,6 +124,21 @@ func (s *Server) join(c *Client) {
 func (s *Server) leave(c *Client) {
 	delete(s.clients, c.ID)
 	fmt.Printf("client leaved with id = %s\n", c.ID)
+}
+
+func (s *Server) broadcast(cls []*Client, msg *ReqMsg) {
+	for _, c := range cls {
+		if c.ID != msg.Client.ID {
+			res := NewResMsg(msg)
+			err := c.conn.WriteJSON(res)
+			if err != nil {
+				fmt.Printf("error sending res to client %v", err)
+				continue
+			}
+		}
+	}
+
+	fmt.Println("broadcast sent")
 }
 
 func (s *Server) HandleWS(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +159,8 @@ func (s *Server) HandleWS(w http.ResponseWriter, r *http.Request) {
 	client := NewClient(conn)
 
 	s.joinClient <- client
+
+	go client.readMsgLoop(s)
 
 }
 
